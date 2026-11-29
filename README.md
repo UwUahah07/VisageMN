@@ -7,8 +7,9 @@ VisageMN is an Android file manager starter built with Kotlin and Jetpack Compos
 - Browse a user-selected folder and navigate into subfolders.
 - Select files and folders.
 - Import `.plugin` or `.zip` plugin packages and enable/disable them.
-- Run JavaScript plugin commands in an Android WebView runtime with a small `Visage` bridge.
+- Run JavaScript plugin commands in a WebView runtime with a documented, permission-checked host bridge.
 - Demonstration archive plugin: create ZIP archives and extract ZIP files in the selected folder.
+- ZIP extraction rejects traversal paths, caps entry count and total expanded size, and cleans partial output on failure.
 
 ## Build
 
@@ -28,4 +29,4 @@ See [PLUGINS.md](PLUGINS.md) and the sample under `sample-plugin/` for the manif
 
 ## Permissions and limits
 
-The app only sees the folder selected by the user through SAF. Plugins run in WebView JavaScript, have no Node.js or direct file-system API, and can request only the documented host operations on the user's current selection. WebView is not a security boundary for untrusted code; only import plugins you trust.
+The app only sees the folder selected by the user through SAF. Plugins have no Node.js or direct file-system API. Archive operations are explicitly granted with `files.archive` and `files.extract` permissions and apply to the user's current selection. WebView is not a security boundary for untrusted code; only import plugins you trust.

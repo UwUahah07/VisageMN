@@ -10,29 +10,29 @@ my-plugin.plugin
 └── main.js
 ```
 
-`plugin.json` example:
+Manifest example:
 
 ```json
 {
   "id": "example.archive",
   "name": "Archive tools",
   "version": "1.0.0",
-  "main": "main.js"
+  "main": "main.js",
+  "permissions": ["files.archive", "files.extract"]
 }
 ```
 
-The `id` must contain only letters, digits, dots, underscores, and hyphens. The `main` path must point to a JavaScript file included in the archive.
+`id` contains only letters, digits, dots, underscores, and hyphens. `main` must point to a JavaScript file included in the archive. Import limits apply to package size and script count.
 
 ## JavaScript API
 
-The app evaluates `main.js` in a WebView with no Node.js APIs and a small `Visage` API:
+The app evaluates `main.js` in a WebView with no Node.js APIs, no file/content access, and navigation/network requests blocked. The host exposes only documented bridge methods. Archive operations require the matching permission in the manifest and are scoped to the user's selected SAF items and open folder.
 
 ```js
 Visage.registerCommand({
   id: "archive",
-  label: "Archive / extract",
+  label: "Archive selected files",
   run: function () {
-    // Use the currently selected file(s); ZIP files are extracted by the demo plugin.
     Visage.archiveSelected();
   }
 });
@@ -40,18 +40,16 @@ Visage.registerCommand({
 
 Available host calls:
 
-- `Visage.registerCommand({id, label, run})` — add a button for the command.
-- `Visage.archiveSelected()` — ZIP currently selected files into the current folder.
-- `Visage.extractSelected()` — extract one selected ZIP into a new subfolder.
+- `Visage.registerCommand({id, label, run})` — add a command button.
+- `Visage.archiveSelected()` — ZIP currently selected files into the current folder. Requires `files.archive`.
+- `Visage.extractSelected()` — extract one selected ZIP into a new subfolder. Requires `files.extract`.
 - `Visage.log(message)` — show a short status message.
 
-The host currently rejects folder inputs for archiving and requires one ZIP for extraction. Operations use SAF URIs and the folder the user opened in the file manager. The sample command detects a selected `.zip` name and chooses extraction; otherwise it archives.
+The current archive operation supports selected files (not folders); extraction rejects unsafe paths, limits entries and total uncompressed output, and removes partial extraction output on failure. Import only plugins you trust: plugin JavaScript is active code and can invoke any host methods that its declared permissions allow.
 
 ## Import and test
 
 1. Package `plugin.json` and `main.js` at the archive root.
 2. In VisageMN, choose **Plugins → Import plugin archive**.
 3. Enable the plugin in the plugin list.
-4. Open a folder, select file(s), and tap **Archive / Extract** (or load plugin commands and tap its command).
-
-Only install plugins you trust. WebView JavaScript has no Node.js access, but a plugin can invoke the host operations exposed above on the user's current selection.
+4. Open a folder, select file(s), load plugin commands, then run a command.

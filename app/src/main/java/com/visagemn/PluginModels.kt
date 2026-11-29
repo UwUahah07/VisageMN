@@ -7,5 +7,6 @@ data class PluginRecord(
     val version: String,
     val main: String,
     val script: String,
-    val enabled: Boolean
+    val enabled: Boolean,
+    val permissions: Set<String> = emptySet()
 )
