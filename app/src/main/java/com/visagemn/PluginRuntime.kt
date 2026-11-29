@@ -48,13 +48,13 @@ class ArchiveOperations(private val context: Context) {
         val archiveName = displayName(uri)
         val base = archiveName.substringBeforeLast('.', archiveName).ifBlank { "extracted" }
         val target = directory.createDirectory(uniqueName(directory, base)) ?: error("Could not create extraction folder")
-        var files = 0
+        var entries = 0
         var totalBytes = 0L
         try {
             ZipInputStream(BufferedInputStream(context.contentResolver.openInputStream(uri) ?: error("Could not read archive"))).use { input ->
                 var entry = input.nextEntry
                 while (entry != null) {
-                    require(++files <= MAX_ENTRIES) { "Archive contains too many entries." }
+                    require(++entries <= MAX_ENTRIES) { "Archive contains too many entries." }
                     val parts = safeEntryParts(entry.name)
                     var parent = target
                     parts.dropLast(1).forEach { segment ->
@@ -78,17 +78,16 @@ class ArchiveOperations(private val context: Context) {
                 }
             }
         } catch (error: Throwable) {
-            target.deleteRecursively()
+            deleteRecursively(target)
             throw error
         }
-        return "Extracted $files entr${if (files == 1) "y" else "ies"} to ${target.name}"
+        return "Extracted $entries entr${if (entries == 1) "y" else "ies"} to ${target.name}"
     }
 
     private fun safeEntryParts(raw: String): List<String> {
         val path = raw.replace('\\', '/')
         require(path.isNotBlank() && !path.startsWith('/') && !Regex("^[A-Za-z]:").containsMatchIn(path)) { "Invalid ZIP path" }
-        val trimmed = path.removeSuffix("/")
-        val parts = trimmed.split('/')
+        val parts = path.removeSuffix("/").split('/')
         require(parts.isNotEmpty() && parts.all { it.isNotBlank() && it != "." && it != ".." }) { "Unsafe ZIP entry: $raw" }
         return parts
     }
@@ -105,6 +104,11 @@ class ArchiveOperations(private val context: Context) {
             copied += read
         }
         return copied
+    }
+
+    private fun deleteRecursively(document: DocumentFile) {
+        if (document.isDirectory) document.listFiles().forEach(::deleteRecursively)
+        document.delete()
     }
 
     private fun displayName(uri: Uri): String = DocumentFile.fromSingleUri(context, uri)?.name ?: "file"
@@ -125,9 +129,10 @@ class ArchiveOperations(private val context: Context) {
     }
 }
 
-/** Runs a plugin script in a WebView with no filesystem or network access exposed to JavaScript. */
+/** Runs a plugin script in a WebView with a deliberately small host bridge. */
 class PluginRuntime(context: Context) {
-    private val webView = WebView(context.applicationContext)
+    // WebView must receive an Activity/themed context, not the application context.
+    private val webView = WebView(context)
     @Volatile private var destroyed = false
     private var bridge: Bridge? = null
 
@@ -142,7 +147,7 @@ class PluginRuntime(context: Context) {
     }
 
     fun load(plugin: PluginRecord, selected: List<Uri>, directory: DocumentFile, onReady: (List<PluginCommand>) -> Unit) {
-        val host = Bridge(ArchiveOperations(webView.context), selected, directory, plugin.permissions) { message -> PluginEvents.notify(message) }
+        val host = Bridge(ArchiveOperations(context), selected, directory, plugin.permissions) { message -> PluginEvents.notify(message) }
         bridge = host
         webView.removeJavascriptInterface("AndroidHost")
         webView.addJavascriptInterface(host, "AndroidHost")
@@ -166,7 +171,7 @@ class PluginRuntime(context: Context) {
                 if (destroyed) return
                 val source = bootstrap + "\n" + plugin.script + "\nJSON.stringify(window.__commands.map(function(c){return c.id;}))"
                 view.evaluateJavascript(source) {
-                    if (!destroyed) onReady(host.commands.toList())
+                    if (!destroyed) onReady(host.commands)
                 }
             }
         }
