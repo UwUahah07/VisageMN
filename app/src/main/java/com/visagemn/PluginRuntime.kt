@@ -1,0 +1,129 @@
+package com.visagemn
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.documentfile.provider.DocumentFile
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+/** SAF-backed ZIP operations. The caller supplies only user-selected content URIs. */
+class ArchiveOperations(private val context: Context) {
+    fun archive(selected: List<Uri>, directory: DocumentFile): String {
+        require(selected.isNotEmpty()) { "Select at least one item first." }
+        val name = if (selected.size == 1) "${displayName(selected.first()).substringBeforeLast('.', displayName(selected.first()))}.zip" else "archive.zip"
+        val output = directory.createFile("application/zip", uniqueName(directory, name)) ?: error("Could not create ZIP file")
+        ZipOutputStream(BufferedOutputStream(context.contentResolver.openOutputStream(output.uri) ?: error("Could not open output"))).use { zip ->
+            selected.forEach { uri ->
+                val file = DocumentFile.fromSingleUri(context, uri) ?: error("Could not access selected item")
+                require(!file.isDirectory) { "Select files only for this first archive implementation." }
+                zip.putNextEntry(ZipEntry(safeName(displayName(uri))))
+                context.contentResolver.openInputStream(uri)?.use { input -> input.copyTo(zip) } ?: error("Could not read ${displayName(uri)}")
+                zip.closeEntry()
+            }
+        }
+        return "Created ${output.name}"
+    }
+
+    fun extract(selected: List<Uri>, directory: DocumentFile): String {
+        require(selected.size == 1) { "Select one ZIP file to extract." }
+        val uri = selected.single()
+        val base = displayName(uri).substringBeforeLast('.', displayName(uri)).ifBlank { "extracted" }
+        val target = directory.createDirectory(uniqueName(directory, base)) ?: error("Could not create extraction folder")
+        var count = 0
+        ZipInputStream(BufferedInputStream(context.contentResolver.openInputStream(uri) ?: error("Could not read archive"))).use { input ->
+            var entry = input.nextEntry
+            while (entry != null) {
+                val path = entry.name.replace('\\', '/')
+                require(!path.startsWith('/') && path.split('/').none { it == ".." || it.isEmpty() }) { "Unsafe ZIP entry: ${entry.name}" }
+                var parent = target
+                val parts = path.split('/')
+                parts.dropLast(1).forEach { segment -> parent = parent.findFile(segment) ?: parent.createDirectory(segment) ?: error("Could not create folder") }
+                if (entry.isDirectory) {
+                    if (parent.findFile(parts.last()) == null) parent.createDirectory(parts.last())
+                } else {
+                    val out = parent.createFile("application/octet-stream", parts.last()) ?: error("Could not create ${parts.last()}")
+                    context.contentResolver.openOutputStream(out.uri)?.use { output -> input.copyTo(output) } ?: error("Could not write ${parts.last()}")
+                    count++
+                }
+                input.closeEntry()
+                entry = input.nextEntry
+            }
+        }
+        return "Extracted $count file(s) to ${target.name}"
+    }
+
+    private fun displayName(uri: Uri): String = DocumentFile.fromSingleUri(context, uri)?.name ?: "file"
+    private fun safeName(name: String): String = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file" }
+    private fun uniqueName(dir: DocumentFile, base: String): String {
+        if (dir.findFile(base) == null) return base
+        val stem = base.substringBeforeLast('.', base)
+        val ext = base.substringAfterLast('.', "")
+        var index = 1
+        while (dir.findFile(if (ext.isEmpty()) "$stem ($index)" else "$stem ($index).$ext") != null) index++
+        return if (ext.isEmpty()) "$stem ($index)" else "$stem ($index).$ext"
+    }
+}
+
+class PluginRuntime(context: Context) {
+    private val webView = WebView(context.applicationContext)
+    private var bridge: Bridge? = null
+
+    init {
+        webView.settings.javaScriptEnabled = true
+        webView.settings.allowFileAccess = false
+        webView.settings.allowContentAccess = false
+        webView.webViewClient = WebViewClient()
+    }
+
+    fun load(plugin: PluginRecord, selected: List<Uri>, directory: DocumentFile, onReady: (List<PluginCommand>) -> Unit) {
+        val host = Bridge(ArchiveOperations(webView.context), selected, directory) { message -> PluginEvents.notify(message) }
+        bridge = host
+        webView.removeJavascriptInterface("AndroidHost")
+        webView.addJavascriptInterface(host, "AndroidHost")
+        val bootstrap = """
+            window.__commands = [];
+            window.Visage = {
+              registerCommand: function(command) { if (command && command.id && command.label && typeof command.run === 'function') { window.__commands.push(command); AndroidHost.registerCommand(command.id, command.label); } },
+              archiveSelected: function() { AndroidHost.archiveSelected(); },
+              extractSelected: function() { AndroidHost.extractSelected(); },
+              log: function(message) { AndroidHost.log(String(message)); }
+            };
+        """.trimIndent()
+        webView.loadDataWithBaseURL("https://visagemn.invalid/", "<html><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'\"><body></body></html>", "text/html", "UTF-8", null)
+        webView.postDelayed({
+            webView.evaluateJavascript(bootstrap + "\n" + plugin.script + "\nJSON.stringify(window.__commands.map(c => c.id))") { onReady(host.commands.toList()) }
+        }, 100)
+    }
+
+    fun run(commandId: String) {
+        webView.evaluateJavascript("(function(){var c=window.__commands.find(function(x){return x.id===${JSONObject.quote(commandId)}}); if(c)c.run();})()", null)
+    }
+
+    fun destroy() { bridge = null; webView.removeJavascriptInterface("AndroidHost"); webView.destroy() }
+
+    private class Bridge(
+        private val operations: ArchiveOperations,
+        private val selected: List<Uri>,
+        private val directory: DocumentFile,
+        private val notify: (String) -> Unit
+    ) {
+        val commands = mutableListOf<PluginCommand>()
+        @JavascriptInterface fun registerCommand(id: String, label: String) { if (id.length < 80 && label.length < 100) commands.add(PluginCommand(id, label)) }
+        @JavascriptInterface fun archiveSelected() = runCatching { operations.archive(selected, directory) }.onSuccess(notify).onFailure { notify(it.message ?: "Archive failed") }
+        @JavascriptInterface fun extractSelected() = runCatching { operations.extract(selected, directory) }.onSuccess(notify).onFailure { notify(it.message ?: "Extraction failed") }
+        @JavascriptInterface fun log(message: String) { notify(message.take(300)) }
+    }
+}
+
+object PluginEvents {
+    @Volatile var onMessage: ((String) -> Unit)? = null
+    fun notify(message: String) { onMessage?.invoke(message) }
+}
+
