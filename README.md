@@ -1,12 +1,13 @@
 # VisageMN
 
-VisageMN is an Android file manager starter built with Kotlin and Jetpack Compose. It uses Android's Storage Access Framework (SAF) so users explicitly choose the folder the app can browse and modify.
+VisageMN is an Android file manager starter built with Kotlin and Jetpack Compose. It uses Android's Storage Access Framework (SAF) so users explicitly choose folders the app can browse and modify.
 
 ## Current features
 
-- Browse a user-selected folder and navigate into subfolders; the selected root folder is restored on relaunch when its SAF permission remains available.
-- Select files and folders, search names in the current folder, and sort entries by name, MIME type, size, or modification time.
-- Rename one selected item and recursively delete selected files or folders after confirmation.
+- Browse a user-selected folder and navigate into subfolders; the root folder is restored on relaunch when its SAF permission remains available.
+- Select files, search the current folder, and sort entries by name, MIME type, size, or modification time.
+- Rename one selected item and recursively delete selected items after confirmation.
+- Copy or move selected files to a destination folder selected by the user. Name conflicts are handled by adding a numbered suffix.
 - Import `.plugin` or `.zip` plugin packages and enable/disable them.
 - Run JavaScript plugin commands in a WebView runtime with a documented, permission-checked host bridge.
 - Demonstration archive plugin: create ZIP archives and extract ZIP files in the selected folder.
@@ -30,4 +31,4 @@ See [PLUGINS.md](PLUGINS.md) and the sample under `sample-plugin/` for the manif
 
 ## Permissions and limits
 
-The app only sees the folder selected by the user through SAF. Plugins have no Node.js or direct file-system API. Archive operations are explicitly granted with `files.archive` and `files.extract` permissions and apply to the user's current selection. WebView is not a security boundary for untrusted code; only import plugins you trust.
+The app only sees folders selected by the user through SAF. Plugins have no Node.js or direct file-system API. Archive operations are explicitly granted with `files.archive` and `files.extract` permissions and apply to the user's current selection. WebView is not a security boundary for untrusted code; only import plugins you trust.

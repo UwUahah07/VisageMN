@@ -23,6 +23,8 @@ private enum class SortMode(val label: String) {
     NAME("Name"), TYPE("Type"), SIZE("Size"), MODIFIED("Last modified")
 }
 
+private enum class TransferAction { COPY, MOVE }
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,6 +56,8 @@ class MainActivity : ComponentActivity() {
         var showDeleteConfirmation by remember { mutableStateOf(false) }
         var showRenameDialog by remember { mutableStateOf(false) }
         var renameValue by remember { mutableStateOf("") }
+        var transferAction by remember { mutableStateOf<TransferAction?>(null) }
+        var transferSelection by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
         fun refresh() {
             entries = current?.listFiles()?.toList().orEmpty()
@@ -81,9 +85,7 @@ class MainActivity : ComponentActivity() {
                         { it.name?.lowercase().orEmpty() }
                     )
                     SortMode.MODIFIED -> compareBy<DocumentFile>(
-                        { !it.isDirectory },
-                        { -it.lastModified() },
-                        { it.name?.lowercase().orEmpty() }
+                        { !it.isDirectory }, { -it.lastModified() }, { it.name?.lowercase().orEmpty() }
                     )
                 }
             )
@@ -92,8 +94,7 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 runCatching {
                     contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                     root = DocumentFile.fromTreeUri(this, uri)
                     current = root
@@ -103,6 +104,21 @@ class MainActivity : ComponentActivity() {
                     notice = "Folder opened"
                 }.onFailure { notice = it.message ?: "Could not open folder" }
             }
+        }
+        val transferPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            val action = transferAction
+            transferAction = null
+            if (uri != null && action != null) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                    val destination = DocumentFile.fromTreeUri(this, uri) ?: error("Could not access destination folder")
+                    SafFileOperations(this).copyOrMove(transferSelection, destination, action == TransferAction.MOVE)
+                }.onSuccess { notice = it; selected.clear(); refresh() }
+                    .onFailure { notice = it.message ?: "File transfer failed"; refresh() }
+            }
+            transferSelection = emptyList()
         }
         val pluginPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) runCatching { store.import(uri) }
@@ -116,8 +132,7 @@ class MainActivity : ComponentActivity() {
 
         if (showSettings) {
             AlertDialog(
-                onDismissRequest = { showSettings = false },
-                title = { Text("Plugins") },
+                onDismissRequest = { showSettings = false }, title = { Text("Plugins") },
                 text = {
                     Column {
                         Button(onClick = { pluginPicker.launch(arrayOf("application/zip", "application/octet-stream")) }) {
@@ -145,14 +160,11 @@ class MainActivity : ComponentActivity() {
 
         if (showRenameDialog) {
             AlertDialog(
-                onDismissRequest = { showRenameDialog = false },
-                title = { Text("Rename item") },
+                onDismissRequest = { showRenameDialog = false }, title = { Text("Rename item") },
                 text = {
                     OutlinedTextField(
-                        value = renameValue,
-                        onValueChange = { renameValue = it },
-                        label = { Text("New name") },
-                        singleLine = true
+                        value = renameValue, onValueChange = { renameValue = it },
+                        label = { Text("New name") }, singleLine = true
                     )
                 },
                 confirmButton = {
@@ -166,10 +178,7 @@ class MainActivity : ComponentActivity() {
                             }
                             check(file?.renameTo(renameValue) == true) { "Could not rename item" }
                         }.onSuccess {
-                            selected.clear()
-                            refresh()
-                            notice = "Item renamed"
-                            showRenameDialog = false
+                            selected.clear(); refresh(); notice = "Item renamed"; showRenameDialog = false
                         }.onFailure { notice = it.message ?: "Rename failed" }
                     }) { Text("Rename") }
                 },
@@ -179,8 +188,7 @@ class MainActivity : ComponentActivity() {
 
         if (showDeleteConfirmation) {
             AlertDialog(
-                onDismissRequest = { showDeleteConfirmation = false },
-                title = { Text("Delete selected items?") },
+                onDismissRequest = { showDeleteConfirmation = false }, title = { Text("Delete selected items?") },
                 text = { Text("This permanently deletes ${selected.size} selected item(s), including folder contents.") },
                 confirmButton = {
                     TextButton(onClick = {
@@ -205,11 +213,8 @@ class MainActivity : ComponentActivity() {
                 Text(current?.name ?: "No folder selected", style = MaterialTheme.typography.bodySmall)
                 Text(notice, style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Search this folder") },
-                    singleLine = true
+                    value = searchQuery, onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(), label = { Text("Search this folder") }, singleLine = true
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Sort:")
@@ -217,10 +222,7 @@ class MainActivity : ComponentActivity() {
                         TextButton(onClick = { showSortMenu = true }) { Text(sortMode.label) }
                         DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
                             SortMode.entries.forEach { mode ->
-                                DropdownMenuItem(
-                                    text = { Text(mode.label) },
-                                    onClick = { sortMode = mode; showSortMenu = false }
-                                )
+                                DropdownMenuItem(text = { Text(mode.label) }, onClick = { sortMode = mode; showSortMenu = false })
                             }
                         }
                     }
@@ -228,34 +230,30 @@ class MainActivity : ComponentActivity() {
                     if (selected.isNotEmpty()) {
                         TextButton(onClick = {
                             val file = entries.firstOrNull { it.uri == selected.singleOrNull() }
-                            renameValue = file?.name.orEmpty()
-                            showRenameDialog = true
+                            renameValue = file?.name.orEmpty(); showRenameDialog = true
                         }, enabled = selected.size == 1) { Text("Rename") }
+                        TextButton(onClick = { transferSelection = selected.toList(); transferAction = TransferAction.COPY; transferPicker.launch(null) }) {
+                            Text("Copy to…")
+                        }
+                        TextButton(onClick = { transferSelection = selected.toList(); transferAction = TransferAction.MOVE; transferPicker.launch(null) }) {
+                            Text("Move to…")
+                        }
                         TextButton(onClick = { showDeleteConfirmation = true }) { Text("Delete") }
                     }
                 }
                 Row {
                     TextButton(onClick = {
-                        if (current != null && current != root) {
-                            current = root
-                            selected.clear()
-                            refresh()
-                        }
+                        if (current != null && current != root) { current = root; selected.clear(); refresh() }
                     }, enabled = current != null && current != root) { Text("Up") }
                     TextButton(onClick = {
                         if (current != null) {
-                            commands = emptyList()
-                            activeRuntime?.destroy()
-                            activeRuntime = null
+                            commands = emptyList(); activeRuntime?.destroy(); activeRuntime = null
                             val enabledPlugins = plugins.filter { it.enabled }
                             if (enabledPlugins.isEmpty()) notice = "Enable a plugin first"
                             enabledPlugins.forEach { plugin ->
                                 activeRuntime = PluginRuntime(this@MainActivity).also { runtime ->
                                     runtime.load(plugin, selected.toList(), current!!) { found ->
-                                        runOnUiThread {
-                                            commands = commands + found
-                                            if (commands.isEmpty()) notice = "Plugin registered no commands"
-                                        }
+                                        runOnUiThread { commands = commands + found; if (commands.isEmpty()) notice = "Plugin registered no commands" }
                                     }
                                 }
                             }
@@ -268,16 +266,11 @@ class MainActivity : ComponentActivity() {
                         val uri = file.uri
                         val checked = selected.contains(uri)
                         Row(Modifier.fillMaxWidth().clickable {
-                            if (file.isDirectory) {
-                                current = file
-                                selected.clear()
-                                searchQuery = ""
-                                refresh()
-                            } else if (checked) selected.remove(uri) else selected.add(uri)
+                            if (file.isDirectory) { current = file; selected.clear(); searchQuery = ""; refresh() }
+                            else if (checked) selected.remove(uri) else selected.add(uri)
                         }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (!file.isDirectory) {
-                                Checkbox(checked, onCheckedChange = { if (it) selected.add(uri) else selected.remove(uri) })
-                            } else Text("📁", Modifier.padding(horizontal = 12.dp))
+                            if (!file.isDirectory) Checkbox(checked, onCheckedChange = { if (it) selected.add(uri) else selected.remove(uri) })
+                            else Text("📁", Modifier.padding(horizontal = 12.dp))
                             Column {
                                 Text(file.name ?: "(unnamed)")
                                 Text(
@@ -295,16 +288,12 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     Button(enabled = selected.isNotEmpty() && current != null, onClick = {
                         val plugin = plugins.firstOrNull { it.enabled } ?: run {
-                            notice = "Import and enable the sample plugin"
-                            return@Button
+                            notice = "Import and enable the sample plugin"; return@Button
                         }
                         activeRuntime?.destroy()
                         activeRuntime = PluginRuntime(this@MainActivity).also { runtime ->
                             runtime.load(plugin, selected.toList(), current!!) { found ->
-                                runOnUiThread {
-                                    commands = found
-                                    if (found.isEmpty()) notice = "Plugin registered no commands"
-                                }
+                                runOnUiThread { commands = found; if (found.isEmpty()) notice = "Plugin registered no commands" }
                             }
                         }
                     }) { Text("Archive / Extract") }
