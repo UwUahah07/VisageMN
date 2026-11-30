@@ -4,8 +4,9 @@ VisageMN is an Android file manager starter built with Kotlin and Jetpack Compos
 
 ## Current features
 
-- Browse a user-selected folder and navigate into subfolders.
-- Select files and folders.
+- Browse a user-selected folder and navigate into subfolders; the selected root folder is restored on relaunch when its SAF permission remains available.
+- Select files and folders, search names in the current folder, and sort entries by name, MIME type, size, or modification time.
+- Rename one selected item and recursively delete selected files or folders after confirmation.
 - Import `.plugin` or `.zip` plugin packages and enable/disable them.
 - Run JavaScript plugin commands in a WebView runtime with a documented, permission-checked host bridge.
 - Demonstration archive plugin: create ZIP archives and extract ZIP files in the selected folder.

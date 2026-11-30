@@ -1,5 +1,6 @@
 package com.visagemn
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -18,6 +19,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 
+private enum class SortMode(val label: String) {
+    NAME("Name"), TYPE("Type"), SIZE("Size"), MODIFIED("Last modified")
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -27,33 +32,76 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun VisageApp() {
         val store = remember { PluginStore(this) }
-        var root by remember { mutableStateOf<DocumentFile?>(null) }
-        var current by remember { mutableStateOf<DocumentFile?>(null) }
-        var entries by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
+        val navigationPrefs = remember { getSharedPreferences("navigation", Context.MODE_PRIVATE) }
+        var root by remember {
+            mutableStateOf(
+                navigationPrefs.getString("root_uri", null)?.let { savedUri ->
+                    runCatching { DocumentFile.fromTreeUri(this, Uri.parse(savedUri)) }.getOrNull()
+                }
+            )
+        }
+        var current by remember { mutableStateOf(root) }
+        var entries by remember { mutableStateOf(root?.listFiles()?.toList().orEmpty()) }
         val selected = remember { mutableStateListOf<Uri>() }
         var plugins by remember { mutableStateOf(store.list()) }
         var commands by remember { mutableStateOf<List<PluginCommand>>(emptyList()) }
         var activeRuntime by remember { mutableStateOf<PluginRuntime?>(null) }
-        var notice by remember { mutableStateOf("Choose a folder to get started") }
+        var notice by remember { mutableStateOf(if (root == null) "Choose a folder to get started" else "Folder restored") }
         var showSettings by remember { mutableStateOf(false) }
+        var searchQuery by remember { mutableStateOf("") }
+        var sortMode by remember { mutableStateOf(SortMode.NAME) }
+        var showSortMenu by remember { mutableStateOf(false) }
+        var showDeleteConfirmation by remember { mutableStateOf(false) }
+        var showRenameDialog by remember { mutableStateOf(false) }
+        var renameValue by remember { mutableStateOf("") }
 
         fun refresh() {
-            entries = current?.listFiles()?.sortedWith(
-                compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase() ?: "" })
-            ).orEmpty()
+            entries = current?.listFiles()?.toList().orEmpty()
+            selected.retainAll(entries.map { it.uri }.toSet())
         }
+
+        fun deleteRecursively(file: DocumentFile) {
+            if (file.isDirectory) file.listFiles().forEach(::deleteRecursively)
+            check(file.delete()) { "Could not delete ${file.name ?: "item"}" }
+        }
+
+        val visibleEntries = entries
+            .filter { it.name.orEmpty().contains(searchQuery.trim(), ignoreCase = true) }
+            .sortedWith(
+                when (sortMode) {
+                    SortMode.NAME -> compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase().orEmpty() })
+                    SortMode.TYPE -> compareBy<DocumentFile>(
+                        { !it.isDirectory },
+                        { if (it.isDirectory) "" else it.type.orEmpty().lowercase() },
+                        { it.name?.lowercase().orEmpty() }
+                    )
+                    SortMode.SIZE -> compareBy<DocumentFile>(
+                        { !it.isDirectory },
+                        { if (it.isDirectory) 0L else it.length() },
+                        { it.name?.lowercase().orEmpty() }
+                    )
+                    SortMode.MODIFIED -> compareBy<DocumentFile>(
+                        { !it.isDirectory },
+                        { -it.lastModified() },
+                        { it.name?.lowercase().orEmpty() }
+                    )
+                }
+            )
 
         val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
-                root = DocumentFile.fromTreeUri(this, uri)
-                current = root
-                selected.clear()
-                refresh()
-                notice = "Folder opened"
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                    root = DocumentFile.fromTreeUri(this, uri)
+                    current = root
+                    navigationPrefs.edit().putString("root_uri", uri.toString()).apply()
+                    selected.clear()
+                    refresh()
+                    notice = "Folder opened"
+                }.onFailure { notice = it.message ?: "Could not open folder" }
             }
         }
         val pluginPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -95,6 +143,58 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        if (showRenameDialog) {
+            AlertDialog(
+                onDismissRequest = { showRenameDialog = false },
+                title = { Text("Rename item") },
+                text = {
+                    OutlinedTextField(
+                        value = renameValue,
+                        onValueChange = { renameValue = it },
+                        label = { Text("New name") },
+                        singleLine = true
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val file = entries.firstOrNull { it.uri == selected.singleOrNull() }
+                        runCatching {
+                            require(renameValue.isNotBlank() && renameValue != "." && renameValue != "..") { "Enter a valid name" }
+                            require('/' !in renameValue && '\\' !in renameValue) { "Names cannot contain path separators" }
+                            require(current?.findFile(renameValue)?.uri == null || current?.findFile(renameValue)?.uri == file?.uri) {
+                                "An item with that name already exists"
+                            }
+                            check(file?.renameTo(renameValue) == true) { "Could not rename item" }
+                        }.onSuccess {
+                            selected.clear()
+                            refresh()
+                            notice = "Item renamed"
+                            showRenameDialog = false
+                        }.onFailure { notice = it.message ?: "Rename failed" }
+                    }) { Text("Rename") }
+                },
+                dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") } }
+            )
+        }
+
+        if (showDeleteConfirmation) {
+            AlertDialog(
+                onDismissRequest = { showDeleteConfirmation = false },
+                title = { Text("Delete selected items?") },
+                text = { Text("This permanently deletes ${selected.size} selected item(s), including folder contents.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val files = entries.filter { it.uri in selected }
+                        runCatching { files.forEach(::deleteRecursively) }
+                            .onSuccess { selected.clear(); refresh(); notice = "Items deleted" }
+                            .onFailure { refresh(); notice = it.message ?: "Delete failed" }
+                        showDeleteConfirmation = false
+                    }) { Text("Delete") }
+                },
+                dismissButton = { TextButton(onClick = { showDeleteConfirmation = false }) { Text("Cancel") } }
+            )
+        }
+
         Scaffold(topBar = {
             TopAppBar(title = { Text("VisageMN") }, actions = {
                 TextButton(onClick = { showSettings = true }) { Text("Plugins") }
@@ -102,24 +202,60 @@ class MainActivity : ComponentActivity() {
             })
         }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
-                Text(current?.uri?.lastPathSegment ?: "No folder selected", style = MaterialTheme.typography.bodySmall)
+                Text(current?.name ?: "No folder selected", style = MaterialTheme.typography.bodySmall)
                 Text(notice, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Search this folder") },
+                    singleLine = true
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Sort:")
+                    Box {
+                        TextButton(onClick = { showSortMenu = true }) { Text(sortMode.label) }
+                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                            SortMode.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Text(mode.label) },
+                                    onClick = { sortMode = mode; showSortMenu = false }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (selected.isNotEmpty()) {
+                        TextButton(onClick = {
+                            val file = entries.firstOrNull { it.uri == selected.singleOrNull() }
+                            renameValue = file?.name.orEmpty()
+                            showRenameDialog = true
+                        }, enabled = selected.size == 1) { Text("Rename") }
+                        TextButton(onClick = { showDeleteConfirmation = true }) { Text("Delete") }
+                    }
+                }
                 Row {
                     TextButton(onClick = {
                         if (current != null && current != root) {
-                            current = DocumentFile.fromTreeUri(this@MainActivity, root!!.uri) ?: root
-                            refresh()
+                            current = root
                             selected.clear()
+                            refresh()
                         }
-                    }) { Text("Up") }
+                    }, enabled = current != null && current != root) { Text("Up") }
                     TextButton(onClick = {
                         if (current != null) {
                             commands = emptyList()
-                            plugins.filter { it.enabled }.forEach { plugin ->
-                                activeRuntime?.destroy()
+                            activeRuntime?.destroy()
+                            activeRuntime = null
+                            val enabledPlugins = plugins.filter { it.enabled }
+                            if (enabledPlugins.isEmpty()) notice = "Enable a plugin first"
+                            enabledPlugins.forEach { plugin ->
                                 activeRuntime = PluginRuntime(this@MainActivity).also { runtime ->
                                     runtime.load(plugin, selected.toList(), current!!) { found ->
-                                        runOnUiThread { commands = found; if (found.isEmpty()) notice = "Plugin registered no commands" }
+                                        runOnUiThread {
+                                            commands = commands + found
+                                            if (commands.isEmpty()) notice = "Plugin registered no commands"
+                                        }
                                     }
                                 }
                             }
@@ -128,18 +264,26 @@ class MainActivity : ComponentActivity() {
                 }
                 if (selected.isNotEmpty()) Text("Selected: ${selected.size}")
                 LazyColumn(Modifier.weight(1f)) {
-                    items(entries, key = { it.uri.toString() }) { file ->
+                    items(visibleEntries, key = { it.uri.toString() }) { file ->
                         val uri = file.uri
                         val checked = selected.contains(uri)
                         Row(Modifier.fillMaxWidth().clickable {
-                            if (file.isDirectory) { current = file; selected.clear(); refresh() }
-                            else if (checked) selected.remove(uri) else selected.add(uri)
+                            if (file.isDirectory) {
+                                current = file
+                                selected.clear()
+                                searchQuery = ""
+                                refresh()
+                            } else if (checked) selected.remove(uri) else selected.add(uri)
                         }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (!file.isDirectory) Checkbox(checked, onCheckedChange = { if (it) selected.add(uri) else selected.remove(uri) })
-                            else Text("📁", Modifier.padding(horizontal = 12.dp))
+                            if (!file.isDirectory) {
+                                Checkbox(checked, onCheckedChange = { if (it) selected.add(uri) else selected.remove(uri) })
+                            } else Text("📁", Modifier.padding(horizontal = 12.dp))
                             Column {
                                 Text(file.name ?: "(unnamed)")
-                                Text(if (file.isDirectory) "Folder" else "File", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    if (file.isDirectory) "Folder" else "${file.type ?: "File"} • ${file.length()} bytes",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
                             }
                         }
                         HorizontalDivider()
