@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun VisageApp() {
         val store = remember { PluginStore(this) }
         val navigationPrefs = remember { getSharedPreferences("navigation", Context.MODE_PRIVATE) }
+        val favoritesPrefs = remember { getSharedPreferences("favorites", Context.MODE_PRIVATE) }
         var root by remember {
             mutableStateOf(
                 navigationPrefs.getString("root_uri", null)?.let { savedUri ->
@@ -45,6 +46,10 @@ class MainActivity : ComponentActivity() {
         var current by remember { mutableStateOf(root) }
         var entries by remember { mutableStateOf(root?.listFiles()?.toList().orEmpty()) }
         val selected = remember { mutableStateListOf<Uri>() }
+        var favoriteUris by remember {
+            mutableStateOf(favoritesPrefs.getStringSet("uris", emptySet()).orEmpty().toSet())
+        }
+        var favoritesOnly by remember { mutableStateOf(false) }
         var plugins by remember { mutableStateOf(store.list()) }
         var commands by remember { mutableStateOf<List<PluginCommand>>(emptyList()) }
         var activeRuntime by remember { mutableStateOf<PluginRuntime?>(null) }
@@ -64,6 +69,13 @@ class MainActivity : ComponentActivity() {
             selected.retainAll(entries.map { it.uri }.toSet())
         }
 
+        fun toggleFavorite(uri: Uri) {
+            val key = uri.toString()
+            val updated = if (key in favoriteUris) favoriteUris - key else favoriteUris + key
+            favoriteUris = updated
+            favoritesPrefs.edit().putStringSet("uris", updated).apply()
+        }
+
         fun deleteRecursively(file: DocumentFile) {
             if (file.isDirectory) file.listFiles().forEach(::deleteRecursively)
             check(file.delete()) { "Could not delete ${file.name ?: "item"}" }
@@ -71,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
         val visibleEntries = entries
             .filter { it.name.orEmpty().contains(searchQuery.trim(), ignoreCase = true) }
+            .filter { !favoritesOnly || it.uri.toString() in favoriteUris }
             .sortedWith(
                 when (sortMode) {
                     SortMode.NAME -> compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase().orEmpty() })
@@ -100,6 +113,7 @@ class MainActivity : ComponentActivity() {
                     current = root
                     navigationPrefs.edit().putString("root_uri", uri.toString()).apply()
                     selected.clear()
+                    favoritesOnly = false
                     refresh()
                     notice = "Folder opened"
                 }.onFailure { notice = it.message ?: "Could not open folder" }
@@ -194,7 +208,11 @@ class MainActivity : ComponentActivity() {
                     TextButton(onClick = {
                         val files = entries.filter { it.uri in selected }
                         runCatching { files.forEach(::deleteRecursively) }
-                            .onSuccess { selected.clear(); refresh(); notice = "Items deleted" }
+                            .onSuccess {
+                                favoriteUris = favoriteUris - files.map { it.uri.toString() }.toSet()
+                                favoritesPrefs.edit().putStringSet("uris", favoriteUris).apply()
+                                selected.clear(); refresh(); notice = "Items deleted"
+                            }
                             .onFailure { refresh(); notice = it.message ?: "Delete failed" }
                         showDeleteConfirmation = false
                     }) { Text("Delete") }
@@ -225,6 +243,9 @@ class MainActivity : ComponentActivity() {
                                 DropdownMenuItem(text = { Text(mode.label) }, onClick = { sortMode = mode; showSortMenu = false })
                             }
                         }
+                    }
+                    TextButton(onClick = { favoritesOnly = !favoritesOnly }) {
+                        Text(if (favoritesOnly) "All items" else "★ Favorites")
                     }
                     Spacer(Modifier.weight(1f))
                     if (selected.isNotEmpty()) {
@@ -266,17 +287,20 @@ class MainActivity : ComponentActivity() {
                         val uri = file.uri
                         val checked = selected.contains(uri)
                         Row(Modifier.fillMaxWidth().clickable {
-                            if (file.isDirectory) { current = file; selected.clear(); searchQuery = ""; refresh() }
+                            if (file.isDirectory) { current = file; selected.clear(); searchQuery = ""; favoritesOnly = false; refresh() }
                             else if (checked) selected.remove(uri) else selected.add(uri)
                         }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (!file.isDirectory) Checkbox(checked, onCheckedChange = { if (it) selected.add(uri) else selected.remove(uri) })
                             else Text("📁", Modifier.padding(horizontal = 12.dp))
-                            Column {
+                            Column(Modifier.weight(1f)) {
                                 Text(file.name ?: "(unnamed)")
                                 Text(
                                     if (file.isDirectory) "Folder" else "${file.type ?: "File"} • ${file.length()} bytes",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                            }
+                            TextButton(onClick = { toggleFavorite(uri) }) {
+                                Text(if (uri.toString() in favoriteUris) "★" else "☆")
                             }
                         }
                         HorizontalDivider()

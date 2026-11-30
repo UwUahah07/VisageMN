@@ -6,6 +6,7 @@ VisageMN is an Android file manager starter built with Kotlin and Jetpack Compos
 
 - Browse a user-selected folder and navigate into subfolders; the root folder is restored on relaunch when its SAF permission remains available.
 - Select files, search the current folder, and sort entries by name, MIME type, size, or modification time.
+- Mark files and folders as favorites, persist favorites across launches, and filter the current folder to show only favorites.
 - Rename one selected item and recursively delete selected items after confirmation.
 - Copy or move selected files to a destination folder selected by the user. Name conflicts are handled by adding a numbered suffix.
 - Import `.plugin` or `.zip` plugin packages and enable/disable them.
