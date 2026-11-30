@@ -130,7 +130,7 @@ class ArchiveOperations(private val context: Context) {
 }
 
 /** Runs a plugin script in a WebView with a deliberately small host bridge. */
-class PluginRuntime(context: Context) {
+class PluginRuntime(private val context: Context) {
     // WebView must receive an Activity/themed context, not the application context.
     private val webView = WebView(context)
     @Volatile private var destroyed = false
