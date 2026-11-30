@@ -2,6 +2,8 @@ package com.visagemn
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -12,7 +14,6 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.InputStream
 import java.util.Collections
-import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -20,18 +21,17 @@ import java.util.zip.ZipOutputStream
 class ArchiveOperations(private val context: Context) {
     fun archive(selected: List<Uri>, directory: DocumentFile): String {
         require(selected.isNotEmpty()) { "Select at least one item first." }
-        val base = if (selected.size == 1) {
-            displayName(selected.first()).substringBeforeLast('.', displayName(selected.first())).ifBlank { "archive" } + ".zip"
-        } else "archive.zip"
+        val firstName = displayName(selected.first())
+        val base = if (selected.size == 1) firstName.substringBeforeLast('.', firstName).ifBlank { "archive" } + ".zip" else "archive.zip"
         val output = directory.createFile("application/zip", uniqueName(directory, base)) ?: error("Could not create ZIP file")
         try {
             ZipOutputStream(BufferedOutputStream(context.contentResolver.openOutputStream(output.uri) ?: error("Could not open output"))).use { zip ->
                 selected.forEach { uri ->
                     val file = DocumentFile.fromSingleUri(context, uri) ?: error("Could not access selected item")
                     require(!file.isDirectory) { "Select files only for this archive operation." }
-                    zip.putNextEntry(ZipEntry(safeName(displayName(uri))))
-                    context.contentResolver.openInputStream(uri)?.use { input -> input.copyTo(zip) }
-                        ?: error("Could not read ${displayName(uri)}")
+                    zip.putNextEntry(java.util.zip.ZipEntry(safeName(displayName(uri))))
+                    val input = context.contentResolver.openInputStream(uri) ?: error("Could not read ${displayName(uri)}")
+                    input.use { it.copyTo(zip) }
                     zip.closeEntry()
                 }
             }
@@ -65,9 +65,8 @@ class ArchiveOperations(private val context: Context) {
                     } else {
                         val output = parent.createFile("application/octet-stream", parts.last()) ?: error("Could not create ${parts.last()}")
                         try {
-                            context.contentResolver.openOutputStream(output.uri)?.use { stream ->
-                                totalBytes += copyBounded(input, stream, MAX_TOTAL_UNCOMPRESSED_BYTES - totalBytes)
-                            } ?: error("Could not write ${parts.last()}")
+                            val stream = context.contentResolver.openOutputStream(output.uri) ?: error("Could not write ${parts.last()}")
+                            stream.use { totalBytes += copyBounded(input, it, MAX_TOTAL_UNCOMPRESSED_BYTES - totalBytes) }
                         } catch (error: Throwable) {
                             output.delete()
                             throw error
@@ -106,14 +105,12 @@ class ArchiveOperations(private val context: Context) {
         return copied
     }
 
-    private fun deleteRecursively(document: DocumentFile) {
-        if (document.isDirectory) document.listFiles().forEach(::deleteRecursively)
-        document.delete()
+    private fun deleteRecursively(file: DocumentFile) {
+        if (file.isDirectory) file.listFiles().forEach(::deleteRecursively)
+        file.delete()
     }
-
     private fun displayName(uri: Uri): String = DocumentFile.fromSingleUri(context, uri)?.name ?: "file"
     private fun safeName(name: String): String = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file" }
-
     private fun uniqueName(dir: DocumentFile, base: String): String {
         if (dir.findFile(base) == null) return base
         val stem = base.substringBeforeLast('.', base)
@@ -122,19 +119,21 @@ class ArchiveOperations(private val context: Context) {
         while (dir.findFile(if (ext.isEmpty()) "$stem ($index)" else "$stem ($index).$ext") != null) index++
         return if (ext.isEmpty()) "$stem ($index)" else "$stem ($index).$ext"
     }
-
     private companion object {
         const val MAX_ENTRIES = 5_000
         const val MAX_TOTAL_UNCOMPRESSED_BYTES = 512L * 1024 * 1024
     }
 }
 
-/** Runs a plugin script in a WebView with a deliberately small host bridge. */
+/** A single-script WebView runtime with bounded startup and explicit teardown. */
 class PluginRuntime(private val context: Context) {
-    // WebView must receive an Activity/themed context, not the application context.
     private val webView = WebView(context)
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var destroyed = false
     private var bridge: Bridge? = null
+    private var loadCallback: ((List<PluginCommand>) -> Unit)? = null
+    private var loadFinished = false
+    private val timeout = Runnable { finishLoad(emptyList(), "Plugin startup timed out") }
 
     init {
         webView.settings.javaScriptEnabled = true
@@ -147,7 +146,15 @@ class PluginRuntime(private val context: Context) {
     }
 
     fun load(plugin: PluginRecord, selected: List<Uri>, directory: DocumentFile, onReady: (List<PluginCommand>) -> Unit) {
-        val host = Bridge(ArchiveOperations(context), selected, directory, plugin.permissions) { message -> PluginEvents.notify(message) }
+        if (destroyed) return
+        mainHandler.removeCallbacks(timeout)
+        loadFinished = false
+        loadCallback = onReady
+        val host = Bridge(
+            ArchiveOperations(context), selected, directory, plugin.permissions,
+            onRegistered = { if (!loadFinished) finishLoad(it, null) },
+            notify = { message -> PluginEvents.notify(message) }
+        )
         bridge = host
         webView.removeJavascriptInterface("AndroidHost")
         webView.addJavascriptInterface(host, "AndroidHost")
@@ -156,8 +163,8 @@ class PluginRuntime(private val context: Context) {
             window.Visage = {
               registerCommand: function(command) {
                 if (command && command.id && command.label && typeof command.run === 'function') {
-                  window.__commands.push(command);
                   AndroidHost.registerCommand(String(command.id), String(command.label));
+                  if (!window.__commands.some(function(existing) { return existing.id === command.id; })) window.__commands.push(command);
                 }
               },
               archiveSelected: function() { AndroidHost.archiveSelected(); },
@@ -168,13 +175,12 @@ class PluginRuntime(private val context: Context) {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
             override fun onPageFinished(view: WebView, url: String) {
-                if (destroyed) return
-                val source = bootstrap + "\n" + plugin.script + "\nJSON.stringify(window.__commands.map(function(c){return c.id;}))"
-                view.evaluateJavascript(source) {
-                    if (!destroyed) onReady(host.commands)
-                }
+                if (destroyed || loadFinished) return
+                val source = "try {\n$bootstrap\n${plugin.script}\nAndroidHost.scriptFinished();\n} catch (e) { AndroidHost.scriptFailed(String(e)); }"
+                view.evaluateJavascript(source, null)
             }
         }
+        mainHandler.postDelayed(timeout, LOAD_TIMEOUT_MS)
         webView.loadDataWithBaseURL(
             "https://visagemn.invalid/",
             "<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; style-src 'none'\"></head><body></body></html>",
@@ -182,8 +188,18 @@ class PluginRuntime(private val context: Context) {
         )
     }
 
+    private fun finishLoad(commands: List<PluginCommand>, error: String?) {
+        if (destroyed || loadFinished) return
+        loadFinished = true
+        mainHandler.removeCallbacks(timeout)
+        if (error != null) PluginEvents.notify(error)
+        val callback = loadCallback
+        loadCallback = null
+        callback?.invoke(commands)
+    }
+
     fun run(commandId: String) {
-        if (destroyed) return
+        if (destroyed || !loadFinished || bridge?.commands?.none { it.id == commandId } != false) return
         webView.evaluateJavascript(
             "(function(){var c=window.__commands.find(function(x){return x.id===${JSONObject.quote(commandId)}});if(c)c.run();})()",
             null
@@ -193,6 +209,8 @@ class PluginRuntime(private val context: Context) {
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        mainHandler.removeCallbacks(timeout)
+        loadCallback = null
         bridge = null
         webView.removeJavascriptInterface("AndroidHost")
         webView.stopLoading()
@@ -204,37 +222,45 @@ class PluginRuntime(private val context: Context) {
         private val selected: List<Uri>,
         private val directory: DocumentFile,
         private val permissions: Set<String>,
+        private val onRegistered: (List<PluginCommand>) -> Unit,
         private val notify: (String) -> Unit
     ) {
         private val registeredCommands = Collections.synchronizedList(mutableListOf<PluginCommand>())
         val commands: List<PluginCommand> get() = synchronized(registeredCommands) { registeredCommands.toList() }
 
         @JavascriptInterface fun registerCommand(id: String, label: String) {
-            if (!id.matches(Regex("[A-Za-z0-9._-]{1,80}")) || label.isBlank() || label.length > 100) return
+            if (!PluginCommandRules.isValid(id, label)) return
             synchronized(registeredCommands) {
-                if (registeredCommands.none { it.id == id }) registeredCommands.add(PluginCommand(id, label))
+                if (registeredCommands.none { it.id == id } && registeredCommands.size < MAX_COMMANDS) {
+                    registeredCommands.add(PluginCommand(id, label))
+                }
             }
         }
-
+        @JavascriptInterface fun scriptFinished() { onRegistered(commands) }
+        @JavascriptInterface fun scriptFailed(message: String) { PluginEvents.notify("Plugin script failed: ${message.take(200)}"); onRegistered(emptyList()) }
         @JavascriptInterface fun archiveSelected() {
             if (!permissions.contains(PERMISSION_ARCHIVE)) return notify("Plugin lacks permission: $PERMISSION_ARCHIVE")
-            runCatching { operations.archive(selected, directory) }
-                .onSuccess(notify).onFailure { notify(it.message ?: "Archive failed") }
+            runCatching { operations.archive(selected, directory) }.onSuccess(notify).onFailure { notify(it.message ?: "Archive failed") }
         }
-
         @JavascriptInterface fun extractSelected() {
             if (!permissions.contains(PERMISSION_EXTRACT)) return notify("Plugin lacks permission: $PERMISSION_EXTRACT")
-            runCatching { operations.extract(selected, directory) }
-                .onSuccess(notify).onFailure { notify(it.message ?: "Extraction failed") }
+            runCatching { operations.extract(selected, directory) }.onSuccess(notify).onFailure { notify(it.message ?: "Extraction failed") }
         }
-
         @JavascriptInterface fun log(message: String) { notify(message.take(300)) }
 
         private companion object {
             const val PERMISSION_ARCHIVE = "files.archive"
             const val PERMISSION_EXTRACT = "files.extract"
+            const val MAX_COMMANDS = 50
         }
     }
+
+    private companion object { const val LOAD_TIMEOUT_MS = 15_000L }
+}
+
+object PluginCommandRules {
+    fun isValid(id: String, label: String): Boolean =
+        id.matches(Regex("[A-Za-z0-9._-]{1,80}")) && label.isNotBlank() && label.length <= 100
 }
 
 object PluginEvents {
